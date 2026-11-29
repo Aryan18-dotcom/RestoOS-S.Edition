@@ -1,4 +1,6 @@
 /** @type {import('next').NextConfig} */
-const nextConfig = {};
+const nextConfig = {
+  serverExternalPackages: ["pdf-to-printer", "pdfkit"],
+};
 
 export default nextConfig;

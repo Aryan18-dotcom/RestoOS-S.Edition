@@ -4,6 +4,58 @@ import { getSession, isValidObjectId } from "@/lib/auth";
 import { isBranchManagerRole } from "@/lib/roles";
 import Order from "@/models/Order";
 import Product from "@/models/Product";
+import Branch from "@/models/Branch";
+
+export async function GET(_request, { params }) {
+  try {
+    const session = await getSession();
+    if (!session || !isBranchManagerRole(session.role) || !session.branchId || !session.orgId) {
+      return NextResponse.json({ error: "Branch Manager access required" }, { status: 403 });
+    }
+    const { id } = await params;
+    if (!isValidObjectId(id)) return NextResponse.json({ error: "Invalid order ID" }, { status: 400 });
+    await connectToDatabase();
+
+    const [order, branch] = await Promise.all([
+      Order.findOne({
+        _id: id,
+        orgId: session.orgId,
+        branchId: session.branchId,
+      }).lean(),
+      Branch.findOne({
+        _id: session.branchId,
+        orgId: session.orgId,
+        isActive: true,
+      }).select("name address gstin upiId payerName autoPrintKOT autoPrintBill").lean(),
+    ]);
+    if (!order || !branch) return NextResponse.json({ error: "Order not found" }, { status: 404 });
+
+    return NextResponse.json({
+      order: {
+        ...order,
+        id: order._id.toString(),
+        items: order.items.map((item) => ({
+          ...item,
+          productId: item.productId.toString(),
+        })),
+      },
+      branch: {
+        name: branch.name,
+        address: branch.address,
+        gstin: branch.gstin,
+        autoPrintKOT: branch.autoPrintKOT,
+        autoPrintBill: branch.autoPrintBill,
+        paymentSettings: {
+          upiId: branch.upiId || "",
+          upiPayerName: branch.payerName || "",
+          upiCurrency: "INR",
+        },
+      },
+    });
+  } catch (err) {
+    return NextResponse.json({ error: err.message }, { status: 500 });
+  }
+}
 
 export async function PATCH(request, { params }) {
   try {
