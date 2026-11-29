@@ -1,18 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import QRCode from "qrcode";
 import { formatTokenNumber } from "@/lib/order-token";
 import {
-  Bluetooth,
   CircleDollarSign,
+  ClipboardList,
   Eye,
+  Loader2,
   Minus,
   Plus,
   Printer,
   Receipt,
   Search,
-  Usb,
   Utensils,
   X,
 } from "lucide-react";
@@ -24,6 +25,7 @@ import {
 } from "@/lib/escpos";
 import Login from "@/components/Login";
 import { isBranchManagerRole } from "@/lib/roles";
+import { printerConnections, readPrinterSettings } from "@/lib/printer-settings";
 
 const money = (amount) =>
   new Intl.NumberFormat("en-IN", {
@@ -55,11 +57,7 @@ export default function Pos() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [activePayment, setActivePayment] = useState("");
-  const [usbLabel, setUsbLabel] = useState("Connect counter printer");
-  const [bluetoothLabel, setBluetoothLabel] = useState("Connect kitchen printer");
-  const usbDevice = useRef(null);
-  const bluetoothCharacteristic = useRef(null);
-
+  const [printingTarget, setPrintingTarget] = useState("");
   const subtotal = useMemo(
     () => Math.round(cart.reduce((sum, entry) => sum + entry.price * entry.quantity, 0) * 100) / 100,
     [cart],
@@ -116,6 +114,41 @@ export default function Pos() {
     }
 
     load().catch((error) => setStatus(error.message));
+  }, []);
+
+  useEffect(() => {
+    const orderId = new URLSearchParams(window.location.search).get("editOrder");
+    if (!orderId) return undefined;
+    let active = true;
+
+    async function loadOrderForEditing() {
+      const response = await fetch(`/api/branch-manager/orders/${encodeURIComponent(orderId)}`);
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not load order");
+      if (!active) return;
+
+      setLastOrder({ order: result.order, branch: result.branch });
+      setBranch(result.branch);
+      setBillEdit({
+        notes: result.order.notes || "",
+        paymentMode: result.order.paymentMode,
+        items: result.order.items.map((item) => ({
+          productId: item.productId,
+          name: item.name,
+          quantity: String(item.quantity),
+          specialNote: item.specialNote || "",
+          unitPrice: item.unitPrice,
+          total: item.total,
+        })),
+      });
+      setShowBill(false);
+      setStatus(`Editing order #${formatTokenNumber(result.order.tokenNumber)}.`);
+    }
+
+    loadOrderForEditing().catch((error) => {
+      if (active) setStatus(error.message);
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -205,92 +238,73 @@ export default function Pos() {
     );
   }
 
-  async function connectUSB() {
-    if (!navigator.usb) {
-      setStatus("WebUSB is unavailable. Use a supported Chromium browser over HTTPS.");
-      return;
-    }
-    const device = await navigator.usb.requestDevice({ filters: [] });
-    await device.open();
-    if (!device.configuration) await device.selectConfiguration(1);
-    usbDevice.current = device;
-    setUsbLabel(device.productName || "Counter printer connected");
-    device.addEventListener("disconnect", () => {
-      if (usbDevice.current === device) {
-        usbDevice.current = null;
-        setUsbLabel("Connect counter printer");
-      }
-    });
-    setStatus("Counter printer connected.");
-  }
-
-  async function connectBluetooth() {
-    if (!navigator.bluetooth) {
-      setStatus("Web Bluetooth is unavailable. Use a supported Chromium browser over HTTPS.");
-      return;
-    }
-    const device = await navigator.bluetooth.requestDevice({
-      acceptAllDevices: true,
-      optionalServices: ["000018f0-0000-1000-8000-00805f9b34fb"],
-    });
-    const server = await device.gatt.connect();
-    const services = await server.getPrimaryServices();
-    let writable = null;
-    for (const service of services) {
-      const characteristics = await service.getCharacteristics();
-      writable = characteristics.find(
-        (characteristic) =>
-          characteristic.properties.write || characteristic.properties.writeWithoutResponse,
+  async function printConfigured(target, branchToPrint, order) {
+    const functionsToPrint = target === "bill" ? ["Counter"] : ["KOT"];
+    let printers = readPrinterSettings().filter(
+      (printer) => printer.enabled !== false && functionsToPrint.includes(printer.function),
+    );
+    if (target === "kot" && !printers.length) {
+      printers = readPrinterSettings().filter(
+        (printer) => printer.enabled !== false && printer.function === "Kitchen",
       );
-      if (writable) break;
     }
-    if (!writable) {
-      device.gatt.disconnect();
-      throw new Error("No writable printer characteristic was exposed by this device.");
+    if (!printers.length) {
+      throw new Error(`No printer is assigned to ${functionsToPrint[0]}. Configure one in Settings.`);
     }
-    bluetoothCharacteristic.current = writable;
-    setBluetoothLabel(device.name || "Kitchen printer connected");
-    device.addEventListener("gattserverdisconnected", () => {
-      bluetoothCharacteristic.current = null;
-      setBluetoothLabel("Connect kitchen printer");
-    });
-    setStatus("Kitchen printer connected.");
-  }
 
-  async function testPrinter(target) {
-    const message = new TextEncoder().encode("\u001b@\u001ba\u0001PRINTER TEST\n\n\u001dV\u0000");
-    try {
-      if (target === "bill") {
-        await printToUSB(usbDevice.current, message);
-      } else {
-        await printToBluetooth(bluetoothCharacteristic.current, message);
+    const bytes = target === "bill"
+      ? buildCounterBill({ branch: branchToPrint, order })
+      : buildKitchenKot({ branch: branchToPrint, order });
+    const results = await Promise.allSettled(printers.map(async (printer) => {
+      if (printer.connectionType === "wifi") {
+        if (!printer.queueName) {
+          throw new Error(`${printer.name || printer.function} has no Windows printer queue selected.`);
+        }
+        const response = await fetch("/api/branch-manager/print", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            orderId: order.id || order._id,
+            target,
+            printerName: printer.queueName,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Server printing failed");
+        return;
       }
-      setStatus(`${target === "bill" ? "Counter" : "Kitchen"} printer test sent.`);
-    } catch (error) {
-      setStatus(error.message);
-    }
+
+      const connection = printerConnections.get(printer.id);
+      if (!connection) throw new Error(`${printer.name || printer.function} is not connected. Reconnect it in Settings.`);
+      if (printer.connectionType === "wired") {
+        await printToUSB(connection.device, bytes);
+      } else {
+        await printToBluetooth(connection.characteristic, bytes);
+      }
+    }));
+    const errors = results
+      .filter((result) => result.status === "rejected")
+      .map((result) => result.reason.message);
+    if (errors.length) throw new Error(errors.join("; "));
+    return printers.map((printer) => printer.queueName || printer.name || printer.function);
   }
 
   async function printLastOrder(target) {
+    if (printingTarget) return;
     if (!lastOrder) {
       setStatus("Settle an order before printing.");
       return;
     }
+    const printLabel = target === "bill" ? "Bill" : "KOT";
+    setPrintingTarget(target);
+    setStatus(`Sending ${printLabel} to the configured printer…`);
     try {
-      if (target === "bill") {
-        await printToUSB(
-          usbDevice.current,
-          buildCounterBill({ branch: lastOrder.branch, order: lastOrder.order }),
-        );
-      } else {
-        await printToBluetooth(
-          bluetoothCharacteristic.current,
-          buildKitchenKot({ branch: lastOrder.branch, order: lastOrder.order }),
-        );
-      }
-      setStatus(`${target === "bill" ? "Bill" : "Kitchen ticket"} printed for order ${formatTokenNumber(lastOrder.order.tokenNumber)}.`);
+      const destinations = await printConfigured(target, lastOrder.branch, lastOrder.order);
+      setStatus(`${printLabel} print sent to ${destinations.join(", ")} for order ${formatTokenNumber(lastOrder.order.tokenNumber)}.`);
     } catch (error) {
-      setStatus(error.message);
+      setStatus(`Could not print ${printLabel.toLowerCase()}: ${error.message}`);
+    } finally {
+      setPrintingTarget("");
     }
   }
 
@@ -431,16 +445,10 @@ export default function Pos() {
       setDiscountPercent(0);
       const [billResult, kotResult] = await Promise.allSettled([
         result.branch.autoPrintBill
-          ? printToUSB(
-              usbDevice.current,
-              buildCounterBill({ branch: result.branch, order: result.order }),
-            )
+          ? printConfigured("bill", result.branch, result.order)
           : Promise.resolve(),
         result.branch.autoPrintKOT
-          ? printToBluetooth(
-              bluetoothCharacteristic.current,
-              buildKitchenKot({ branch: result.branch, order: result.order }),
-            )
+          ? printConfigured("kot", result.branch, result.order)
           : Promise.resolve(),
       ]);
       const errors = [
@@ -489,37 +497,20 @@ export default function Pos() {
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button
-            onClick={() => connectUSB().catch((error) => setStatus(error.message))}
-            className="flex items-center gap-2 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm font-semibold hover:bg-paper"
-          >
-            <Usb size={17} /> {usbLabel}
-          </button>
-          <button
-            onClick={() => connectBluetooth().catch((error) => setStatus(error.message))}
-            className="flex items-center gap-2 rounded-lg border border-black/10 bg-white px-3 py-2 text-sm font-semibold hover:bg-paper"
-          >
-            <Bluetooth size={17} /> {bluetoothLabel}
-          </button>
-          <button
-            disabled={!usbDevice.current}
-            onClick={() => testPrinter("bill")}
-            className="rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold hover:bg-paper disabled:opacity-40"
-          >
-            Test counter
-          </button>
-          <button
-            disabled={!bluetoothCharacteristic.current}
-            onClick={() => testPrinter("kot")}
-            className="rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold hover:bg-paper disabled:opacity-40"
-          >
-            Test kitchen
-          </button>
+          <Link href="/pos/settings" className="flex items-center gap-2 rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold hover:bg-paper">
+            <Printer size={17} /> Printer settings
+          </Link>
+          <Link href="/pos/orders" className="flex items-center gap-2 rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold hover:bg-paper">
+            <ClipboardList size={17} /> Orders
+          </Link>
           <button
             onClick={async () => {
               await fetch("/api/auth/logout", { method: "POST" });
-              usbDevice.current?.close().catch(() => {});
-              bluetoothCharacteristic.current?.service?.device?.gatt?.disconnect();
+              for (const connection of printerConnections.values()) {
+                connection.device?.close().catch(() => {});
+                connection.characteristic?.service?.device?.gatt?.disconnect();
+              }
+              printerConnections.clear();
               window.location.reload();
             }}
             className="rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold hover:bg-paper"
@@ -850,22 +841,24 @@ export default function Pos() {
               <Receipt size={15} /> View bill
             </button>
             <button
-              disabled={!lastOrder}
+              disabled={!lastOrder || Boolean(printingTarget)}
               onClick={() => printLastOrder("bill")}
-              className="flex items-center justify-center gap-2 rounded-lg px-2 py-2 text-xs font-semibold text-black/55 hover:bg-paper"
+              className="flex items-center justify-center gap-2 rounded-lg px-2 py-2 text-xs font-semibold text-black/55 hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Printer size={15} /> Manual print bill
+              {printingTarget === "bill" ? <Loader2 size={15} className="animate-spin" /> : <Printer size={15} />}
+              {printingTarget === "bill" ? "Sending bill…" : "Manual print bill"}
             </button>
             <button
-              disabled={!lastOrder}
+              disabled={!lastOrder || Boolean(printingTarget)}
               onClick={() => printLastOrder("kot")}
-              className="flex items-center justify-center gap-2 rounded-lg px-2 py-2 text-xs font-semibold text-black/55 hover:bg-paper"
+              className="flex items-center justify-center gap-2 rounded-lg px-2 py-2 text-xs font-semibold text-black/55 hover:bg-paper disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <Printer size={15} /> Manual print KOT
+              {printingTarget === "kot" ? <Loader2 size={15} className="animate-spin" /> : <Printer size={15} />}
+              {printingTarget === "kot" ? "Sending KOT…" : "Manual print KOT"}
             </button>
             <button
               disabled={!lastOrder}
-              onClick={() => setShowKot(true)}
+              onClick={() => { setShowBill(false); setShowKot(true); }}
               className="flex items-center justify-center gap-2 rounded-lg px-2 py-2 text-xs font-semibold text-black/55 hover:bg-paper"
             >
               <Eye size={15} /> View KOT
@@ -973,13 +966,21 @@ export default function Pos() {
                   </button>
                 </>
               ) : (
-                <>
-                  <button onClick={() => setShowBill(false)} className="rounded-lg border border-black/10 px-4 py-2 text-sm font-semibold">Close</button>
-                  <button onClick={beginBillEdit} className="rounded-lg border border-forest px-4 py-2 text-sm font-bold text-forest">Edit order</button>
-                  <button onClick={() => printLastOrder("bill")} className="flex items-center gap-2 rounded-lg bg-forest px-4 py-2 text-sm font-bold text-white">
-                    <Printer size={15} /> Print bill
+                <div className="flex w-full flex-wrap justify-end gap-2">
+                  <button onClick={() => { setShowBill(false); setShowKot(true); }} className="flex items-center gap-2 rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold">
+                    <Eye size={15} /> View KOT
                   </button>
-                </>
+                  <button onClick={() => printLastOrder("kot")} disabled={Boolean(printingTarget)} className="flex items-center gap-2 rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold disabled:opacity-40">
+                    {printingTarget === "kot" ? <Loader2 size={15} className="animate-spin" /> : <Printer size={15} />}
+                    {printingTarget === "kot" ? "Sending KOT…" : "Print KOT"}
+                  </button>
+                  <button onClick={() => setShowBill(false)} className="rounded-lg border border-black/10 px-3 py-2 text-sm font-semibold">Close</button>
+                  <button onClick={beginBillEdit} className="rounded-lg border border-forest px-3 py-2 text-sm font-bold text-forest">Edit order</button>
+                  <button onClick={() => printLastOrder("bill")} disabled={Boolean(printingTarget)} className="flex items-center gap-2 rounded-lg bg-forest px-3 py-2 text-sm font-bold text-white disabled:opacity-40">
+                    {printingTarget === "bill" ? <Loader2 size={15} className="animate-spin" /> : <Printer size={15} />}
+                    {printingTarget === "bill" ? "Sending bill…" : "Print bill"}
+                  </button>
+                </div>
               )}
             </div>
           </section>
@@ -1029,10 +1030,12 @@ export default function Pos() {
                 <span className="font-semibold">Order note:</span> {lastOrder.order.notes}
               </p>
             )}
+            {status && <p role="status" aria-live="polite" className="mt-3 rounded-lg bg-paper p-3 text-sm text-black/70">{status}</p>}
             <div className="mt-5 flex justify-end gap-2">
               <button onClick={() => setShowKot(false)} className="rounded-lg border border-black/10 px-4 py-2 text-sm font-semibold">Close</button>
-              <button onClick={() => printLastOrder("kot")} className="flex items-center gap-2 rounded-lg bg-forest px-4 py-2 text-sm font-bold text-white">
-                <Printer size={15} /> Print KOT
+              <button onClick={() => printLastOrder("kot")} disabled={Boolean(printingTarget)} className="flex items-center gap-2 rounded-lg bg-forest px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40">
+                {printingTarget === "kot" ? <Loader2 size={15} className="animate-spin" /> : <Printer size={15} />}
+                {printingTarget === "kot" ? "Sending KOT…" : "Print KOT"}
               </button>
             </div>
           </section>

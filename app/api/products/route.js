@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import connectToDatabase from "@/lib/db";
 import { getSession } from "@/lib/auth";
 import Branch from "@/models/Branch";
+import Category from "@/models/Category";
 import Product from "@/models/Product";
 import { isBranchManagerRole } from "@/lib/roles";
 
@@ -31,8 +32,9 @@ export async function GET() {
     .select("name price costPrice categoryId")
     .populate({
       path: "categoryId",
+      model: Category,
       select: "name parentCategoryId",
-      populate: { path: "parentCategoryId", select: "name" },
+      populate: { path: "parentCategoryId", model: Category, select: "name" },
     })
     .sort({ name: 1 })
     .lean();
